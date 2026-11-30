@@ -5,3 +5,331 @@ date: "`r Sys.Date()`"
 output: html_document
 ---
 
+#### Importing the dataset
+
+```{r}
+
+#install.packages("arrow")
+library(arrow)
+library(readr)
+library(dplyr)
+library(tidyr)
+library(stringr)
+library(ggplot2)
+
+```
+
+```{r}
+
+book_df <- read_csv("goodreads_top100_from1980to2023_final.csv")
+
+```
+
+```{r}
+head(book_df)
+str(book_df)
+```
+
+### Descriptive statistics
+
+```{r}
+#how are columns formatted
+raw_cols <- c("num_pages", "publication_date", "price", "genres", "authors",
+              "series_title", "series_release_number")
+for (v in raw_cols) {
+  cat("\n---", v, "---\n")
+  print(head(unique(book_df[[v]]), 15))
+}
+
+#making numeric
+books <- as_tibble(book_df) %>%
+  mutate(across(where(is.factor), as.character)) %>%
+  mutate(across(where(is.character), str_squish)) %>%
+  mutate(across(where(is.character),
+                ~ replace(.x, .x %in% c("", "NA", "N/A", "[]"), NA)))
+
+num_cols <- c("num_pages", "rating_score", "num_ratings", "num_reviews",
+              "current_readers", "want_to_read", "price")
+
+to_number <- function(x) {
+  if (is.numeric(x)) x else parse_number(as.character(x))
+}
+
+books <- books %>%
+  mutate(across(all_of(num_cols), to_number))
+
+#looking for missing values 
+missing_tbl <- tibble(
+  variable    = names(books),
+  n_missing   = colSums(is.na(books)),
+  pct_missing = round(100 * colMeans(is.na(books)), 1)
+) %>%
+  arrange(desc(n_missing))
+print(missing_tbl, n = Inf)
+
+```
+
+```{r}
+#looking for duplicates
+sum(duplicated(books))                          # identical rows
+sum(duplicated(select(books, -any_of(c("Unnamed: 0", "...1", "X")))))  # ignoring row index
+
+books %>% filter(!is.na(isbn)) %>% count(isbn, sort = TRUE) %>% filter(n > 1)
+
+books %>%
+  count(title = str_to_lower(title), authors = str_to_lower(authors), sort = TRUE) %>%
+  filter(n > 1)
+```
+
+```{r}
+numeric_summary <- books %>%
+  select(all_of(num_cols)) %>%
+  pivot_longer(everything(), names_to = "variable", values_to = "value") %>%
+  group_by(variable) %>%
+  summarise(
+    n      = sum(!is.na(value)),
+    mean   = mean(value, na.rm = TRUE),
+    sd     = sd(value, na.rm = TRUE),
+    min    = min(value, na.rm = TRUE),
+    q1     = quantile(value, 0.25, na.rm = TRUE),
+    median = median(value, na.rm = TRUE),
+    q3     = quantile(value, 0.75, na.rm = TRUE),
+    max    = max(value, na.rm = TRUE)
+  )
+print(as.data.frame(numeric_summary), digits = 4)
+
+# Suspicious values
+books %>% filter(num_pages <= 0 | num_pages > 1500) %>% select(title, num_pages, format)
+books %>% filter(rating_score < 1 | rating_score > 5) %>% select(title, rating_score)
+books %>% filter(price <= 0) %>% select(title, price)
+
+
+```
+
+categorical summary of the data
+
+```{r}
+for (v in c("language", "format", "publisher", "authors")) {
+  cat("\n---", v, ":", n_distinct(books[[v]], na.rm = TRUE), "unique values ---\n")
+  books %>%
+    count(value = .data[[v]], sort = TRUE) %>%
+    mutate(pct = round(100 * n / sum(n), 1)) %>%
+    slice_head(n = 15) %>%
+    as.data.frame() %>%
+    print()
+}
+```
+
+```{r}
+genre_long <- books %>%
+  mutate(book_id = row_number()) %>%
+  select(book_id, genres) %>%
+  filter(!is.na(genres)) %>%
+  mutate(genres = str_remove_all(genres, "\\[|\\]|'|\"")) %>%
+  separate_longer_delim(genres, delim = ",") %>%
+  mutate(genre = str_squish(genres)) %>%
+  filter(genre != "") %>%
+  distinct(book_id, genre)
+
+n_distinct(genre_long$genre)
+
+genre_long %>%
+  count(genre, sort = TRUE) %>%
+  mutate(pct_of_books_with_genres = round(100 * n / n_distinct(genre_long$book_id), 1)) %>%
+  slice_head(n = 20)
+
+summary(count(genre_long, book_id)$n)           # genres per book
+```
+
+```{r}
+#publication year 
+books <- books %>%
+  mutate(pub_year = as.integer(str_extract(as.character(publication_date),
+                                           "(19|20)\\d{2}")))
+
+summary(books$pub_year)
+sum(is.na(books$pub_year) & !is.na(books$publication_date))  # failed to extract
+books %>% count(pub_year) %>% print(n = Inf)
+```
+
+plots!
+
+```{r}
+ggplot(books, aes(rating_score)) +
+  geom_histogram(bins = 30, colour = "white") +
+  labs(title = "Distribution of average rating", x = "Rating", y = "Books")
+
+ggplot(books, aes(num_pages)) +
+  geom_histogram(bins = 40, colour = "white") +
+  labs(title = "Distribution of page count", x = "Pages", y = "Books")
+
+
+books %>%
+  select(num_ratings, num_reviews, current_readers, want_to_read) %>%
+  pivot_longer(everything()) %>%
+  ggplot(aes(log1p(value))) +
+  geom_histogram(bins = 30, colour = "white") +
+  facet_wrap(~ name, scales = "free") +
+  labs(x = "log(1 + count)", y = "Books")
+
+ggplot(books, aes(price)) +
+  geom_histogram(bins = 30, colour = "white") +
+  labs(title = "Distribution of price", x = "Price", y = "Books")
+```
+
+### creating a series variable bc of the missingnesss
+
+```{r}
+# Remove rows that match on everything except the row index
+books_clean <- books[!duplicated(select(books, -`...1`)), ]
+nrow(books_clean)   # expect 4339
+
+books_clean <- books_clean %>%
+  mutate(
+    fmt = str_to_lower(format),
+    format_group = case_when(
+      is.na(fmt) | fmt == "unknown binding" ~ "Unknown",
+      fmt %in% c("paperback", "trade paperback") ~ "Paperback",
+      fmt == "mass market paperback" ~ "Mass market",
+      fmt == "hardcover" ~ "Hardcover",
+      fmt %in% c("kindle edition", "ebook", "nook") ~ "Ebook",
+      fmt %in% c("audio cd", "audio cassette", "audiobook") ~ "Audio",
+      TRUE ~ "Other"
+    ),
+    series_position = case_when(
+      is.na(series_title) ~ "Standalone",  
+      is.na(series_release_number) ~ "Unknown",
+      series_release_number == "1" ~ "First",
+      str_detect(series_release_number, "^([2-9]|[1-9]\\d+)$") ~ "Later",
+      TRUE ~ "Other"
+    )
+  ) %>%
+  select(-fmt)
+
+count(books_clean, format, format_group, sort = TRUE) %>% print(n = Inf)
+count(books_clean, series_position)
+
+# Checks to send back
+books_clean %>% filter(!is.na(isbn)) %>% count(isbn) %>% filter(n > 1)
+
+books_clean %>%
+  count(title = str_to_lower(title), authors = str_to_lower(authors)) %>%
+  filter(n > 1)
+
+books_clean %>% count(price == 0)
+
+books_clean %>%
+  filter(num_pages < 20 | num_pages > 1500) %>%
+  select(title, num_pages, format) %>%
+  arrange(num_pages) %>%
+  print(n = Inf)
+
+```
+
+### MODELS
+
+#### Linear regression without regularization
+
+```{r}
+library(caret)
+library(recipes)
+
+#making sure each book's dimensions are tied to THAT BOOK
+book_model <- books_clean %>%
+  mutate(
+    pub_year  = as.numeric(str_extract(as.character(publication_date), "(19|20)\\d{2}")),
+    num_pages = as.numeric(num_pages),
+    language_group = factor(case_when(is.na(language)       ~ "Unknown",
+                                      language == "English" ~ "English",
+                                      TRUE                  ~ "Other"),
+                            levels = c("English", "Other", "Unknown")),
+    format_group    = relevel(factor(format_group), ref = "Paperback"),
+    series_position = relevel(factor(series_position), ref = "Standalone"),
+    publisher       = coalesce(as.character(publisher), "Missing")
+  )
+
+#one 0/1 column per genre
+genre_list <- str_extract_all(coalesce(as.character(book_model$genres), ""),
+                              "'[^']*'|\"[^\"]*\"")
+genre_list <- lapply(genre_list, function(x) str_sub(x, 2, -2))
+all_genres <- sort(unique(unlist(genre_list)))
+
+genre_mat <- sapply(all_genres, function(g) {
+  sapply(genre_list, function(x) as.numeric(g %in% x))
+})
+colnames(genre_mat) <- make.unique(
+  paste0("genre_", str_replace_all(all_genres, "[^A-Za-z0-9]+", "_")), sep = "_")
+
+book_model <- book_model %>%
+  select(rating_score, num_pages, pub_year, language_group,
+         format_group, series_position, publisher) %>%
+  bind_cols(as.data.frame(genre_mat)) %>%
+  as.data.frame()
+```
+
+#### 80/20 split
+
+```{r}
+set.seed(123)
+
+train_rows <- createDataPartition(book_model$rating_score, p = 0.80, list = FALSE)
+book_train <- book_model[train_rows, ]
+book_test  <- book_model[-train_rows, ]
+
+#training data
+book_train <- book_train[sample(nrow(book_train)), ]
+
+```
+
+#### 10 folds
+
+```{r}
+set.seed(123)
+folds <- cut(seq(1, nrow(book_train)), breaks = 10, labels = FALSE)
+
+my.indices <- vector('list', 10)
+for (i in 1:10) {
+  my.indices[[i]] <- which(folds != i)
+}
+
+cv <- trainControl(method = "cv",
+                   index  = my.indices)
+```
+
+##### recipe
+
+```{r}
+blueprint_basic <- recipe(rating_score ~ num_pages + pub_year + language_group +
+                            format_group + series_position,
+                          data = book_train) %>%
+  step_impute_median(num_pages, pub_year) %>%
+  step_normalize(num_pages, pub_year) %>%
+  step_novel(all_nominal_predictors()) %>%
+  step_dummy(all_nominal_predictors()) %>%
+  step_zv(all_predictors()) %>%
+  step_lincomb(all_numeric_predictors())
+
+#adding publisher and genre, making a qualification for "rare" publishers 
+blueprint_full <- recipe(rating_score ~ ., data = book_train) %>%
+  step_impute_median(num_pages, pub_year) %>%
+  step_normalize(num_pages, pub_year) %>%
+  step_other(publisher, threshold = 0.01, other = "Rare") %>%
+  step_nzv(starts_with("genre_"), freq_cut = 99, unique_cut = 10) %>%
+  step_novel(all_nominal_predictors()) %>%
+  step_dummy(all_nominal_predictors()) %>%
+  step_zv(all_predictors()) %>%
+  step_lincomb(all_numeric_predictors())
+
+```
+
+```{r}
+#model with everything
+mod_lm_full <- caret::train(blueprint_full,
+                            data      = book_train,
+                            method    = "lm",
+                            metric    = "RMSE",
+                            trControl = cv)
+mod_lm_full$results
+```
+
+### Ridge
