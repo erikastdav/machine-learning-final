@@ -233,6 +233,7 @@ books_clean %>%
 ```{r}
 library(caret)
 library(recipes)
+library(glmnet)
 
 #making sure each book's dimensions are tied to THAT BOOK
 book_model <- books_clean %>%
@@ -299,7 +300,7 @@ cv <- trainControl(method = "cv",
 ##### recipe
 
 ```{r}
-blueprint_basic <- recipe(rating_score ~ num_pages + pub_year + language_group +
+blueprint <- recipe(rating_score ~ num_pages + pub_year + language_group +
                             format_group + series_position,
                           data = book_train) %>%
   step_impute_median(num_pages, pub_year) %>%
@@ -310,6 +311,7 @@ blueprint_basic <- recipe(rating_score ~ num_pages + pub_year + language_group +
   step_lincomb(all_numeric_predictors())
 
 #adding publisher and genre, making a qualification for "rare" publishers 
+
 blueprint_full <- recipe(rating_score ~ ., data = book_train) %>%
   step_impute_median(num_pages, pub_year) %>%
   step_normalize(num_pages, pub_year) %>%
@@ -333,3 +335,165 @@ mod_lm_full$results
 ```
 
 ### Ridge
+
+```{r}
+
+grid_ridge <- data.frame(alpha  = 0,
+                         lambda = seq(0.001, 0.5, length = 50))
+
+set.seed(123)
+mod_ridge <- caret::train(blueprint_full,
+                          data      = book_train,
+                          method    = "glmnet",
+                          metric    = "RMSE",
+                          trControl = cv,
+                          tuneGrid  = grid_ridge)
+
+plot(mod_ridge)
+
+# Best tuning parameter and its CV performance
+mod_ridge$bestTune
+mod_ridge$results[mod_ridge$results$lambda == mod_ridge$bestTune$lambda, ]
+```
+
+### Lasso
+
+```{r}
+
+grid_lasso <- data.frame(alpha  = 1,
+                         lambda = seq(0.0001, 0.1, length = 50))
+
+set.seed(123)
+mod_lasso <- caret::train(blueprint_full,
+                          data      = book_train,
+                          method    = "glmnet",
+                          metric    = "RMSE",
+                          trControl = cv,
+                          tuneGrid  = grid_lasso)
+
+plot(mod_lasso)
+mod_lasso$bestTune
+```
+
+## comparison / test data 
+
+```{r}
+# CV RMSE comparison
+resamp <- resamples(list(LM = mod_lm_full, Ridge = mod_ridge, Lasso = mod_lasso))
+summary(resamp)
+bwplot(resamp, metric = "RMSE")
+
+# Test set RMSE
+rmse <- function(model, data) {
+  pred <- predict(model, newdata = data)
+  sqrt(mean((data$rating_score - pred)^2))
+}
+
+sapply(list(LM = mod_lm_full, Ridge = mod_ridge, Lasso = mod_lasso),
+       rmse, data = book_test)
+
+```
+
+```{r}
+library(caret)
+library(dplyr)
+library(knitr)
+library(kableExtra)
+
+models <- list(LM = mod_lm_full, Ridge = mod_ridge, Lasso = mod_lasso)
+
+# Number of predictors with nonzero coefficients
+n_nonzero <- function(m) {
+  if (m$method == "lm") {
+    sum(!is.na(coef(m$finalModel))) - 1            # minus intercept
+  } else {
+    cf <- as.matrix(coef(m$finalModel, s = m$bestTune$lambda))
+    sum(cf[-1, 1] != 0)
+  }
+}
+
+results_tab <- bind_rows(lapply(names(models), function(nm) {
+  m    <- models[[nm]]
+  r    <- m$resample                                  # one row per CV fold
+  pred <- predict(m, newdata = book_test)
+  test <- postResample(pred, book_test$rating_score)  # RMSE, Rsquared, MAE
+  
+  data.frame(
+    Model         = nm,
+    Lambda        = if (nm == "LM") NA else m$bestTune$lambda,
+    CV_RMSE       = mean(r$RMSE),
+    CV_RMSE_SD    = sd(r$RMSE),
+    CV_MAE        = mean(r$MAE),
+    CV_R2         = mean(r$Rsquared),
+    Test_RMSE     = unname(test["RMSE"]),
+    Test_MAE      = unname(test["MAE"]),
+    Test_R2       = unname(test["Rsquared"]),
+    N_Predictors  = n_nonzero(m)
+  )
+}))
+
+results_tab %>%
+  mutate(across(where(is.numeric), ~ round(.x, 4))) %>%
+  kable(caption = "Model comparison: lower RMSE/MAE and higher R² are better") %>%
+  kable_styling(full_width = FALSE, bootstrap_options = c("striped", "hover"))
+
+
+baseline_row <- data.frame(
+  Model        = "Baseline (mean)",
+  Lambda       = NA,
+  CV_RMSE      = NA, CV_RMSE_SD = NA, CV_MAE = NA, CV_R2 = NA,
+  Test_RMSE    = sqrt(mean((book_test$rating_score - mean(book_train$rating_score))^2)),
+  Test_MAE     = mean(abs(book_test$rating_score - mean(book_train$rating_score))),
+  Test_R2      = 0,
+  N_Predictors = 0
+)
+
+results_tab_with_base <- bind_rows(baseline_row, results_tab)
+
+results_tab_with_base
+```
+
+```{r}
+# Baseline: always predict the training mean
+base_pred <- rep(mean(book_train$rating_score), nrow(book_test))
+base_rmse <- sqrt(mean((book_test$rating_score - base_pred)^2))
+
+best_rmse <- min(results_tab$Test_RMSE)
+
+base_rmse
+best_rmse
+(base_rmse - best_rmse) / base_rmse   # proportion of error removed
+
+# Test R²: share of variance in ratings explained, out of sample
+pred_best <- predict(mod_lasso, newdata = book_test)   # swap in your best model
+1 - sum((book_test$rating_score - pred_best)^2) /
+  sum((book_test$rating_score - mean(book_train$rating_score))^2)
+
+# Visual check
+plot(book_test$rating_score, pred_best,
+     xlab = "Actual rating", ylab = "Predicted rating")
+abline(0, 1, col = "red")
+```
+
+#### what parameters did lasso pull out? 
+
+```{r}
+cf <- as.matrix(coef(mod_lasso$finalModel, s = mod_lasso$bestTune$lambda))
+
+lasso_coefs <- data.frame(term = rownames(cf), estimate = cf[, 1]) %>%
+  filter(term != "(Intercept)", estimate != 0) %>%
+  arrange(desc(abs(estimate)))
+
+head(lasso_coefs, 20)
+
+# Same idea for ridge (nothing hits zero, so just rank by size)
+cf_r <- as.matrix(coef(mod_ridge$finalModel, s = mod_ridge$bestTune$lambda))
+ridge_coefs <- data.frame(term = rownames(cf_r), estimate = cf_r[, 1]) %>%
+  filter(term != "(Intercept)") %>%
+  arrange(desc(abs(estimate)))
+head(ridge_coefs, 20)
+
+# Plain LM, with p-values
+summary(mod_lm_full$finalModel)$coefficients %>%
+  as.data.frame() %>% arrange(`Pr(>|t|)`) %>% head(20)
+```
